@@ -50,6 +50,12 @@ def build_frame(command: int, data: bytes = b"", seq: int = 0) -> bytes:
 
 
 def parse_reply(buf) -> dict | None:
+    """按 报告ID / 版本 / 命令 / 长度 / 电量范围 判定，不校验校验和。
+
+    实测回包的校验和是「版本..数据」的异或（含 version），与驱动侧
+    「flags..数据」的算法差一个 version 字节；两种口径都出现过，
+    为避免版本差异导致误拒，这里只做结构校验。
+    """
     b = bytes(buf)
     if len(b) < 10 or b[0] != REPORT_ID or b[1] != 0x01:
         return None
@@ -95,12 +101,12 @@ def describe_targets():
 
 def read_device(entry: dict) -> dict:
     if not is_target(entry):
-        return {"online": False, "reason": "skipped: 非目标设备"}
+        return {"online": False, "code": "skipped", "reason": "非目标设备，已跳过"}
     dev = hid.device()
     try:
         dev.open_path(entry["path"])
     except (OSError, IOError) as exc:
-        return {"online": False, "reason": f"open failed: {exc}"}
+        return {"online": False, "code": "open-failed", "reason": f"打开失败：{exc}"}
     try:
         dev.set_nonblocking(1)
         frame = build_frame(CMD_BATTERY)
@@ -108,9 +114,9 @@ def read_device(entry: dict) -> dict:
             try:
                 sent = dev.write(frame)
             except (OSError, ValueError) as exc:
-                return {"online": False, "reason": f"write failed: {exc}"}
+                return {"online": False, "code": "write-failed", "reason": f"发送失败：{exc}"}
             if sent != REPORT_SIZE:
-                return {"online": False, "reason": f"write short: {sent}"}
+                return {"online": False, "code": "write-failed", "reason": f"报文被截断：{sent}/{REPORT_SIZE}"}
             deadline = time.time() + 0.3
             while time.time() < deadline:
                 try:
@@ -120,7 +126,7 @@ def read_device(entry: dict) -> dict:
                 got = parse_reply(resp) if resp else None
                 if got:
                     return {"online": True, **got}
-        return {"online": False, "reason": "no answer (键盘可能休眠)"}
+        return {"online": False, "code": "no-answer", "reason": "设备没有回应（键盘可能休眠）"}
     finally:
         try:
             dev.close()
@@ -133,7 +139,7 @@ def collect() -> dict:
     targets = target_collections()
     if not targets:
         errors.append({"id": f"{TARGET_VID:04x}:{TARGET_PID:04x}", "name": "迈从 G98 V3 接收器",
-                       "reason": "接收器未连接"})
+                       "code": "not-connected", "reason": "没有枚举到接收器"})
     for entry in targets:
         name = (entry.get("product_string") or "").strip() or "迈从 G98 V3 2.4G"
         reading = read_device(entry)
@@ -147,7 +153,7 @@ def collect() -> dict:
             })
         else:
             errors.append({"id": f"{TARGET_VID:04x}:{TARGET_PID:04x}", "name": name,
-                           "reason": reading.get("reason")})
+                           "code": reading.get("code"), "reason": reading.get("reason")})
     now = time.time()
     return {
         "ok": bool(devices),
@@ -159,12 +165,15 @@ def collect() -> dict:
 
 
 def cached_collect() -> dict:
+    """所有结果都缓存（失败也缓存），失败时的重试间隔由 CACHE_SECONDS 决定。
+
+    不缓存失败会导致键盘休眠时每个请求都去打 3 次报文，既吵设备也占线程。
+    """
     with _lock:
         if _cache["payload"] is not None and time.time() - _cache["at"] < CACHE_SECONDS:
             return _cache["payload"]
         payload = collect()
-        if payload["ok"]:
-            _cache["at"], _cache["payload"] = time.time(), payload
+        _cache["at"], _cache["payload"] = time.time(), payload
         return payload
 
 
@@ -213,8 +222,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def log(msg: str):
-    """pythonw 没有控制台，异常只能落到文件里。"""
+    """pythonw 没有控制台，异常只能落到文件里。超过 256 KiB 就轮换一次。"""
     try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 256 * 1024:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
         with open(LOG_PATH, "a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except Exception:
