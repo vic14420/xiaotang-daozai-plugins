@@ -23,6 +23,10 @@ import hid
 
 HOST, PORT = "127.0.0.1", 17359
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.log")
+# 唯一放行的设备：迈从 G98 V3 的 2.4G 接收器及其厂商集合。
+# 任何不匹配 VID/PID/接口/厂商集合的设备都不会被打开，更不会收到报文。
+TARGET_VID, TARGET_PID = 0x3837, 0x1015
+TARGET_USAGE_PAGE, TARGET_USAGE, TARGET_INTERFACE = 0xFF80, 0x01, 2
 REPORT_ID = 0x4D
 CMD_BATTERY = 0x0904
 REPORT_SIZE = 64
@@ -58,21 +62,40 @@ def parse_reply(buf) -> dict | None:
         return None
     state = b[8]
     return {"battery": level, "chargeState": CHARGING.get(state, "unknown"),
-            "charging": state in (1, 2)}
+            "charging": state == 1}
 
 
-def vendor_collections(dev_filter: dict | None = None):
-    found = []
-    for d in hid.enumerate(0, 0):
-        if d.get("usage_page") != 0xFF80 or d.get("usage") != 0x01:
-            continue
-        if dev_filter and (d["vendor_id"], d["product_id"]) != (dev_filter["vendor_id"], dev_filter["product_id"]):
-            continue
-        found.append(d)
-    return found
+def is_target(entry: dict) -> bool:
+    """只有这台接收器的这个集合会被打开。其余设备一律跳过，不发任何报文。"""
+    return (
+        entry.get("vendor_id") == TARGET_VID
+        and entry.get("product_id") == TARGET_PID
+        and entry.get("usage_page") == TARGET_USAGE_PAGE
+        and entry.get("usage") == TARGET_USAGE
+        and entry.get("interface_number") == TARGET_INTERFACE
+    )
+
+
+def target_collections():
+    # 枚举时就带上 VID/PID，缩小到本机型；再用 is_target 复核接口与厂商集合。
+    return [d for d in hid.enumerate(TARGET_VID, TARGET_PID) if is_target(d)]
+
+
+def describe_targets():
+    """只做枚举，不打开设备、不发报文，供 /diag 使用。"""
+    return [{
+        "path": d.get("path", b"").decode(errors="replace") if isinstance(d.get("path"), bytes) else d.get("path"),
+        "vid": f"{d['vendor_id']:04x}",
+        "pid": f"{d['product_id']:04x}",
+        "usage_page": f"{d['usage_page']:04x}",
+        "usage": f"{d['usage']:02x}",
+        "interface": d.get("interface_number"),
+    } for d in target_collections()]
 
 
 def read_device(entry: dict) -> dict:
+    if not is_target(entry):
+        return {"online": False, "reason": "skipped: 非目标设备"}
     dev = hid.device()
     try:
         dev.open_path(entry["path"])
@@ -107,20 +130,24 @@ def read_device(entry: dict) -> dict:
 
 def collect() -> dict:
     devices, errors = [], []
-    for entry in vendor_collections():
-        vid, pid = entry["vendor_id"], entry["product_id"]
-        name = (entry.get("product_string") or "").strip() or "迈从 2.4G 接收器"
+    targets = target_collections()
+    if not targets:
+        errors.append({"id": f"{TARGET_VID:04x}:{TARGET_PID:04x}", "name": "迈从 G98 V3 接收器",
+                       "reason": "接收器未连接"})
+    for entry in targets:
+        name = (entry.get("product_string") or "").strip() or "迈从 G98 V3 2.4G"
         reading = read_device(entry)
         if reading.get("online"):
             devices.append({
-                "id": f"{vid:04x}:{pid:04x}",
+                "id": f"{TARGET_VID:04x}:{TARGET_PID:04x}",
                 "name": name,
                 "kind": "keyboard",
                 "link": "2.4G",
                 **reading,
             })
         else:
-            errors.append({"id": f"{vid:04x}:{pid:04x}", "name": name, "reason": reading.get("reason")})
+            errors.append({"id": f"{TARGET_VID:04x}:{TARGET_PID:04x}", "name": name,
+                           "reason": reading.get("reason")})
     now = time.time()
     return {
         "ok": bool(devices),
@@ -162,7 +189,18 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(cached_collect(), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             elif path == "/diag":
-                self._send(200, json.dumps(collect(), ensure_ascii=False, indent=1).encode("utf-8"),
+                # 只回放缓存 + 枚举结果，不打开设备、不发报文，避免单独触发一次查询
+                payload = {
+                    "target": {
+                        "vid": f"{TARGET_VID:04x}", "pid": f"{TARGET_PID:04x}",
+                        "usage_page": f"{TARGET_USAGE_PAGE:04x}", "usage": f"{TARGET_USAGE:02x}",
+                        "interface": TARGET_INTERFACE,
+                    },
+                    "matched": describe_targets(),
+                    "status": cached_collect(),
+                    "log": LOG_PATH,
+                }
+                self._send(200, json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"),
                            "application/json; charset=utf-8")
             else:
                 self._send(404, b'{"error":"not found"}', "application/json; charset=utf-8")
