@@ -36,7 +36,10 @@ READ_TIMEOUT_MS = 120
 CHARGING = {0: "no-charge", 1: "charging", 2: "full"}
 
 _lock = threading.Lock()
-_cache = {"at": 0.0, "payload": None}
+# 缓存寿命用单调时钟计算：系统时间被往回调整时，缓存不会被当成永远新鲜
+_cache = {"mono": float("-inf"), "at": 0.0, "payload": None}
+_last_sample = {"at": 0}  # 最近一次真正读到数据的时刻（墙钟，用于展示）
+_last_device: dict = {}   # 最近一次成功读到的设备快照，用于键盘休眠时继续展示
 
 
 def build_frame(command: int, data: bytes = b"", seq: int = 0) -> bytes:
@@ -144,36 +147,56 @@ def collect() -> dict:
         name = (entry.get("product_string") or "").strip() or "迈从 G98 V3 2.4G"
         reading = read_device(entry)
         if reading.get("online"):
-            devices.append({
+            snapshot = {
                 "id": f"{TARGET_VID:04x}:{TARGET_PID:04x}",
                 "name": name,
                 "kind": "keyboard",
                 "link": "2.4G",
                 **reading,
-            })
+                "stale": False,
+            }
+            devices.append(snapshot)
+            _last_device.clear()
+            _last_device.update(snapshot)
         else:
             errors.append({"id": f"{TARGET_VID:04x}:{TARGET_PID:04x}", "name": name,
                            "code": reading.get("code"), "reason": reading.get("reason")})
-    now = time.time()
+            # 接收器还在，只是这一轮没回应（键盘休眠等）：继续给出上次读数并标 stale，
+            # 避免宿主把常驻位当"离线"撤下，导致电量条忽隐忽现
+            if _last_device:
+                devices.append({**_last_device, "stale": True})
+    now = int(time.time())
+    fresh = [d for d in devices if not d.get("stale")]
+    if fresh:
+        _last_sample["at"] = now
     return {
         "ok": bool(devices),
-        "updated": int(now),
+        "fresh": bool(fresh),
+        "updated": now,                          # 本次采集时刻
+        "sampled": _last_sample["at"] or None,   # 最近一次真正读到数据的时刻，供插件判断新旧
         "devices": devices,
         "offline": errors,
         "bridge": "mchose-g98v3-battery 1.0.0",
     }
 
 
+def peek_cache() -> dict | None:
+    """只读缓存，绝不触发采集；缓存为空时返回 None。供 /diag 使用。"""
+    with _lock:
+        return _cache["payload"]
+
+
 def cached_collect() -> dict:
     """所有结果都缓存（失败也缓存），失败时的重试间隔由 CACHE_SECONDS 决定。
 
     不缓存失败会导致键盘休眠时每个请求都去打 3 次报文，既吵设备也占线程。
+    寿命按 time.monotonic() 计算：墙钟被往回拨时，缓存不会因为"差值是负数"而永不过期。
     """
     with _lock:
-        if _cache["payload"] is not None and time.time() - _cache["at"] < CACHE_SECONDS:
+        if _cache["payload"] is not None and time.monotonic() - _cache["mono"] < CACHE_SECONDS:
             return _cache["payload"]
         payload = collect()
-        _cache["at"], _cache["payload"] = time.time(), payload
+        _cache["mono"], _cache["at"], _cache["payload"] = time.monotonic(), time.time(), payload
         return payload
 
 
@@ -198,7 +221,7 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(cached_collect(), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             elif path == "/diag":
-                # 只回放缓存 + 枚举结果，不打开设备、不发报文，避免单独触发一次查询
+                # 只回放缓存 + 枚举结果：不打开设备、不发报文，也不触发采集
                 payload = {
                     "target": {
                         "vid": f"{TARGET_VID:04x}", "pid": f"{TARGET_PID:04x}",
@@ -206,7 +229,8 @@ class Handler(BaseHTTPRequestHandler):
                         "interface": TARGET_INTERFACE,
                     },
                     "matched": describe_targets(),
-                    "status": cached_collect(),
+                    "status": peek_cache(),          # 无缓存时为 null，绝不现场查询
+                    "cachedAt": int(_cache["at"]) or None,
                     "log": LOG_PATH,
                 }
                 self._send(200, json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"),
@@ -232,9 +256,14 @@ def log(msg: str):
         pass
 
 
+class ExclusiveServer(ThreadingHTTPServer):
+    # 同一端口只允许一个实例绑定：避免第二个进程"假成功"后请求被旧进程接走
+    allow_reuse_address = False
+
+
 def main():
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = ExclusiveServer((HOST, PORT), Handler)
     except OSError as exc:
         log(f"start failed on {HOST}:{PORT}: {exc}")
         raise
