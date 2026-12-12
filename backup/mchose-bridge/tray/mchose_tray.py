@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import subprocess
@@ -178,6 +179,11 @@ class Popup:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.win: tk.Toplevel | None = None
+        self._anchor: tuple[int, int] | None = None
+        self._opened_at = 0.0
+        self._rect = None
+        self._prev_down = False
+        self._polling = False
 
     def show(self, snap: dict):
         if self.win is not None:
@@ -198,6 +204,8 @@ class Popup:
 
         win = tk.Toplevel(self.root)
         self.win = win
+        # 先隐藏再设置无边框，避免映射一帧带标题栏的空窗口（会闪一个 "tk" 白框）
+        win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.configure(bg="#1E2430")
@@ -213,24 +221,70 @@ class Popup:
         if third:
             tk.Label(body, text=third, bg="#1E2430", fg="#8A93A3",
                      font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(2, 0))
-        tk.Label(body, text="2.4G 无线 · 点击关闭", bg="#1E2430", fg="#5E6774",
+        tk.Label(body, text="2.4G 无线 · 点别处关闭", bg="#1E2430", fg="#5E6774",
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", pady=(6, 0))
 
         win.update_idletasks()
-        w, h = win.winfo_width(), win.winfo_height()
-        x, y = win.winfo_pointerx(), win.winfo_pointery()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        x, y = self.anchor()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         x = min(max(x - w // 2, 8), sw - w - 8)
-        if y + 20 + h > sh:
-            y = y - h - 20
-        else:
-            y = y + 20
-        win.geometry(f"+{x}+{y}")
+        y = y - h - 10 if y - h - 10 >= 8 else y + 26   # 默认在图标正上方
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.deiconify()
+        win.lift()
+        self._rect = (x, y, w, h)
 
         for w_ in (win, body):
             w_.bind("<Button-1>", lambda e: self.close())
         win.bind("<Escape>", lambda e: self.close())
+        # 点空白处（焦点转移）也关闭；刚弹出的 300ms 内忽略，避免抢焦点失败误关
+        self._opened_at = time.time()
+        win.bind("<FocusOut>", self._on_focus_out)
+        win.focus_force()
         win.after(8000, self.close)
+        self._prev_down = False
+        if not self._polling:
+            self._polling = True
+            self.root.after(60, self._poll)
+
+    def _poll(self):
+        """点窗口外面也关掉：轮询左键按下沿 + 光标是否在弹窗矩形外。"""
+        if self.win is None:
+            self._polling = False
+            return
+        try:
+            down = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+            if down and not self._prev_down and time.time() - self._opened_at > 0.25 and self._rect:
+                pt = wintypes.POINT()
+                ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+                x, y, w, h = self._rect
+                inside = x <= pt.x <= x + w and y <= pt.y <= y + h
+                if not inside:
+                    self._prev_down = down
+                    self.close()
+                    self._polling = False
+                    return
+            self._prev_down = down
+        except Exception:
+            pass
+        self.root.after(60, self._poll)
+
+    def _on_focus_out(self, _event=None):
+        if time.time() - self._opened_at > 0.3:
+            self.close()
+
+    def anchor(self) -> tuple[int, int]:
+        """弹窗锚点：优先用托盘图标位置（点图标时鼠标就在它上面），之后固定不再变。"""
+        if self._anchor is not None:
+            return self._anchor
+        try:
+            pt = wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            self._anchor = (pt.x, pt.y)
+        except Exception:
+            self._anchor = (200, 200)
+        return self._anchor
 
     def close(self):
         if self.win is not None:
@@ -323,6 +377,9 @@ def main():
     refresh_data()
 
     root = tk.Tk()
+    # 彻底藏起来：1x1、屏外、无边框，避免首次显示时闪一下默认窗口
+    root.overrideredirect(True)
+    root.geometry("1x1+-10000+-10000")
     root.withdraw()
     popup = Popup(root)
 
