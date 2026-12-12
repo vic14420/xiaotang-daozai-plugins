@@ -14,7 +14,6 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -342,7 +341,7 @@ def single_instance() -> bool:
     return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
 
-def build_menu(icon: pystray.Icon, popup: Popup, refresh_now):
+def build_menu(popup: Popup, refresh_now):
     def item(text, action=None, **kw):
         return pystray.MenuItem(text, action, **kw)
 
@@ -353,6 +352,10 @@ def build_menu(icon: pystray.Icon, popup: Popup, refresh_now):
     updated = time.strftime("%H:%M:%S", time.localtime(snap["at"])) if snap["at"] else "—"
     mode_text = "桥接：本进程内置" if _state["mode"] == "serve" else "桥接：读取已有服务"
 
+    def toggle_autostart(i, it):
+        set_autostart(not autostart_enabled())
+        i.menu = build_menu(popup, refresh_now)
+
     return pystray.Menu(
         item(f"{APP_NAME} · {pct}", None, enabled=False),
         item(f"{state} · 更新 {updated}", None, enabled=False),
@@ -361,7 +364,7 @@ def build_menu(icon: pystray.Icon, popup: Popup, refresh_now):
         item("显示状态", lambda i, it: popup.request(snapshot()), default=True),
         item("立即刷新", lambda i, it: refresh_now()),
         pystray.Menu.SEPARATOR,
-        item("开机自启", lambda i, it: set_autostart(not autostart_enabled()), checked=lambda it: autostart_enabled()),
+        item("开机自启", toggle_autostart, checked=lambda it: autostart_enabled()),
         item("打开数据接口", lambda i, it: webbrowser.open(f"http://{bridge.HOST}:{bridge.PORT}/diag")),
         pystray.Menu.SEPARATOR,
         item("退出", lambda i, it: i.stop()),
@@ -393,25 +396,24 @@ def main():
     popup = Popup(root)
     root.after(80, popup.pump)
 
-    icon = pystray.Icon("mchose-g98v3", make_icon(snapshot()), tooltip(snapshot()),
-                        menu=build_menu(None, popup, lambda: None))
-
     def refresh_now():
         refresh_data()
         snap = snapshot()
         icon.icon = make_icon(snap)
         icon.title = tooltip(snap)
-        icon.menu = build_menu(icon, popup, refresh_now)
+        icon.menu = build_menu(popup, refresh_now)
 
-    def ticker():
-        while True:
-            time.sleep(REFRESH_SECONDS)
-            try:
-                refresh_now()
-            except Exception:
-                log("刷新失败：\n" + traceback.format_exc())
+    icon = pystray.Icon("mchose-g98v3", make_icon(snapshot()), tooltip(snapshot()),
+                        menu=build_menu(popup, refresh_now))
 
-    threading.Thread(target=ticker, daemon=True).start()
+    def tick():
+        try:
+            refresh_now()
+        except Exception:
+            log("刷新失败：\n" + traceback.format_exc())
+        root.after(REFRESH_SECONDS * 1000, tick)
+
+    root.after(REFRESH_SECONDS * 1000, tick)
     if not autostart_enabled():
         set_autostart(True)
 
