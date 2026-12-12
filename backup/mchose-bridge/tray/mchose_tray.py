@@ -23,6 +23,7 @@ import urllib.request
 import webbrowser
 from http.server import ThreadingHTTPServer
 
+import queue
 import tkinter as tk
 from PIL import Image, ImageDraw, ImageFont
 import pystray
@@ -184,6 +185,20 @@ class Popup:
         self._rect = None
         self._prev_down = False
         self._polling = False
+        self._queue: queue.Queue = queue.Queue()
+
+    def request(self, snap: dict):
+        """在 pystray 线程里调用：只入队，真正的 Tk 操作交给主线程（否则会闪出默认 tk 窗口）。"""
+        self._queue.put(snap)
+
+    def pump(self):
+        try:
+            while True:
+                snap = self._queue.get_nowait()
+                self.show(snap)
+        except queue.Empty:
+            pass
+        self.root.after(80, self.pump)
 
     def show(self, snap: dict):
         if self.win is not None:
@@ -240,8 +255,6 @@ class Popup:
         win.bind("<Escape>", lambda e: self.close())
         # 点空白处（焦点转移）也关闭；刚弹出的 300ms 内忽略，避免抢焦点失败误关
         self._opened_at = time.time()
-        win.bind("<FocusOut>", self._on_focus_out)
-        win.focus_force()
         win.after(8000, self.close)
         self._prev_down = False
         if not self._polling:
@@ -269,10 +282,6 @@ class Popup:
         except Exception:
             pass
         self.root.after(60, self._poll)
-
-    def _on_focus_out(self, _event=None):
-        if time.time() - self._opened_at > 0.3:
-            self.close()
 
     def anchor(self) -> tuple[int, int]:
         """弹窗锚点：优先用托盘图标位置（点图标时鼠标就在它上面），之后固定不再变。"""
@@ -349,7 +358,7 @@ def build_menu(icon: pystray.Icon, popup: Popup, refresh_now):
         item(f"{state} · 更新 {updated}", None, enabled=False),
         item(mode_text, None, enabled=False),
         pystray.Menu.SEPARATOR,
-        item("显示状态", lambda i, it: popup.show(snapshot()), default=True),
+        item("显示状态", lambda i, it: popup.request(snapshot()), default=True),
         item("立即刷新", lambda i, it: refresh_now()),
         pystray.Menu.SEPARATOR,
         item("开机自启", lambda i, it: set_autostart(not autostart_enabled()), checked=lambda it: autostart_enabled()),
@@ -382,6 +391,7 @@ def main():
     root.geometry("1x1+-10000+-10000")
     root.withdraw()
     popup = Popup(root)
+    root.after(80, popup.pump)
 
     icon = pystray.Icon("mchose-g98v3", make_icon(snapshot()), tooltip(snapshot()),
                         menu=build_menu(None, popup, lambda: None))
